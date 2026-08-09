@@ -1,0 +1,19 @@
+{
+  "name": "firman-ringkas",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "dev": "npm run build -w @firman/contracts && npm run build -w @firman/api && node scripts/dev.mjs",
+    "build": "npm run build -w @firman/contracts && npm run build -w @firman/api && npm run build -w @firman/web",
+    "typecheck": "npm run build -w @firman/contracts && npm run typecheck -w @firman/api && npm run typecheck -w @firman/web && npm run typecheck -w @firman/contracts",
+    "test": "npm run test -ws --if-present"
+  },
+  "devDependencies": {
+    "concurrently": "9.2.0",
+    "typescript": "5.9.2"
+  },
+  "overrides": { "esbuild": "0.27.2" },
+  "engines": { "node": ">=22" }
+}

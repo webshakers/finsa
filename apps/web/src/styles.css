@@ -79,6 +79,8 @@ footer span { justify-self: end; }
 .support-copy b { font: 28px/1.25 "Newsreader", serif; display: block; margin-bottom: 12px; }
 .support-copy p { margin: 0; color: #57534d; line-height: 1.6; max-width: 520px; }
 .donation-card { border: 1px solid #10100f; background: #f4efe4; padding: 28px; display: grid; gap: 8px; }
+.bank-header { display: flex; align-items: center; gap: 12px; margin-bottom: 4px; }
+.bank-logo { width: 88px; height: 44px; object-fit: cover; border-radius: 4px; display: block; flex-shrink: 0; }
 .bank-label { font-size: 11px; text-transform: uppercase; letter-spacing: .13em; color: #69655e; }
 .account-number { font: 36px/1.1 "Newsreader", serif; letter-spacing: .04em; font-variant-numeric: tabular-nums; }
 .account-name { margin: 0 0 12px; font-size: 14px; color: #2b2a28; }
@@ -120,7 +122,12 @@ footer span { justify-self: end; }
 .share-hint { margin: 0 0 18px; color: #69655e; font-size: 13px; line-height: 1.45; }
 .button-outline { border: 1px solid #10100f; background: transparent; padding: 15px 20px; cursor: pointer; font-size: 12px; font-weight: bold; letter-spacing: .08em; }
 .whatsapp-button { display: flex; align-items: center; justify-content: center; width: 100%; border: 0; padding: 16px; background: #1f6c45; color: #fff; font-size: 12px; font-weight: bold; letter-spacing: .08em; cursor: pointer; text-align: center; text-decoration: none; }
-.toast { position: fixed; right: 24px; bottom: 24px; z-index: 40; background: #10100f; color: #fff; padding: 14px 20px; font-size: 13px; font-weight: 500; letter-spacing: .03em; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+.toast { position: fixed; right: 24px; bottom: 24px; z-index: 50; background: #10100f; color: #fff; padding: 14px 20px; font-size: 13px; font-weight: 500; letter-spacing: .03em; box-shadow: 0 10px 30px rgba(0,0,0,.25); }
+.donation-modal-backdrop { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.66); display: grid; place-items: center; padding: 20px; }
+.donation-modal { position: relative; width: min(500px, 100%); background: #fff; border: 1px solid #10100f; padding: clamp(28px, 5vw, 48px); box-shadow: 0 24px 60px rgba(0,0,0,.32); }
+.donation-modal h2 { font-size: clamp(32px, 5vw, 46px); line-height: 1; margin: 10px 0 16px; }
+.donation-modal-intro { margin: 0 0 24px; color: #57534d; line-height: 1.55; font-size: 15px; }
+.donation-later { margin-top: 20px; color: #57534d; }
 .detail details { margin-top: 45px; }
 .detail summary { cursor: pointer; font-weight: bold; text-transform: uppercase; font-size: 12px; letter-spacing: .08em; }
 .segments { margin-top: 20px; }

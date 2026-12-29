@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { ensureFormattedWhatsAppText, type SermonJob, type SermonJobDetail, type SermonSummary, type ServiceLimits } from "@firman/contracts";
+import bcaLogoUrl from "./assets/bca-logo.webp";
 
 type RecorderState = "idle" | "recording" | "recorded";
 
@@ -36,6 +37,25 @@ function prepareDraft(summary: SermonSummary | null): SermonSummary | null {
   return { ...summary, whatsappText: ensureFormattedWhatsAppText(summary) };
 }
 
+const DONATION_ACCOUNT_NUMBER = "2870435960";
+const DONATION_ACCOUNT_NAME = "Daniel Dwipaskawijaya Kamasi";
+
+function DonationCard({ onCopy }: { onCopy: () => void }) {
+  return (
+    <div className="donation-card">
+      <div className="bank-header">
+        <img className="bank-logo" src={bcaLogoUrl} alt="Logo Bank BCA" />
+        <span className="bank-label">Transfer Bank BCA</span>
+      </div>
+      <strong className="account-number">{DONATION_ACCOUNT_NUMBER}</strong>
+      <p className="account-name">a.n. {DONATION_ACCOUNT_NAME}</p>
+      <button className="button-outline" type="button" onClick={onCopy}>
+        SALIN NOMOR REKENING
+      </button>
+    </div>
+  );
+}
+
 export function App() {
   const [authState, setAuthState] = useState<"checking" | "authenticated" | "required">("checking");
   const [loginError, setLoginError] = useState("");
@@ -49,6 +69,7 @@ export function App() {
   const [draftsById, setDraftsById] = useState<Record<string, SermonSummary>>({});
   const [panelMessages, setPanelMessages] = useState<Record<string, string>>({});
   const [limits, setLimits] = useState<ServiceLimits | null>(null);
+  const [donationModalOpen, setDonationModalOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -110,16 +131,19 @@ export function App() {
   }
 
   useEffect(() => {
-    if (openPanels.length === 0) return;
+    if (!donationModalOpen && openPanels.length === 0) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        const top = openPanels[openPanels.length - 1];
-        if (top) closePanel(top.job.id);
+      if (event.key !== "Escape") return;
+      if (donationModalOpen) {
+        setDonationModalOpen(false);
+        return;
       }
+      const top = openPanels[openPanels.length - 1];
+      if (top) closePanel(top.job.id);
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openPanels]);
+  }, [donationModalOpen, openPanels]);
 
   useEffect(() => {
     let disposed = false;
@@ -588,7 +612,15 @@ export function App() {
                 />
                 <div className="share-actions">
                   <button className="button-outline" type="button" onClick={() => void copyToClipboard(draft.whatsappText, "✓ Teks sudah disalin ke clipboard")}>SALIN TEKS</button>
-                  <a className="whatsapp-button" href={`https://wa.me/?text=${encodeURIComponent(draft.whatsappText)}`} target="_blank" rel="noopener noreferrer">BAGIKAN KE WHATSAPP →</a>
+                  <a
+                    className="whatsapp-button"
+                    href={`https://wa.me/?text=${encodeURIComponent(draft.whatsappText)}`}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    onClick={() => setDonationModalOpen(true)}
+                  >
+                    BAGIKAN KE WHATSAPP →
+                  </a>
                 </div>
                 <p className="share-hint">Membuka WhatsApp melalui tautan khusus (wa.me) dengan teks ringkasan terisi otomatis untuk dikirim ke chat pribadi atau grup.</p>
                 <button className="reprocess-link" onClick={() => void retryJob(job.id)}>Hasil tidak lengkap? Proses ulang audio</button>
@@ -618,20 +650,22 @@ export function App() {
             <b>Firman Ringkas tersedia gratis tanpa login.</b>
             <p>Jika alat ini membantu pelayanan dan jemaat Anda, Anda dapat mengirimkan dukungan sukarela untuk membantu biaya server serta kuota AI.</p>
           </div>
-          <div className="donation-card">
-            <span className="bank-label">Transfer Bank BCA</span>
-            <strong className="account-number">2870435960</strong>
-            <p className="account-name">a.n. Daniel Dwipaskawijaya Kamasi</p>
-            <button
-              className="button-outline"
-              type="button"
-              onClick={() => void copyToClipboard("2870435960", "✓ Nomor rekening BCA sudah disalin.")}
-            >
-              SALIN NOMOR REKENING
-            </button>
-          </div>
+          <DonationCard onCopy={() => void copyToClipboard(DONATION_ACCOUNT_NUMBER, "✓ Nomor rekening BCA sudah disalin.")} />
         </div>
       </section>
+
+      {donationModalOpen && <div className="donation-modal-backdrop" role="presentation" onMouseDown={() => setDonationModalOpen(false)}>
+        <section className="donation-modal" role="dialog" aria-modal="true" aria-labelledby="donation-modal-title" onMouseDown={(event) => event.stopPropagation()}>
+          <button className="detail-close" onClick={() => setDonationModalOpen(false)} aria-label="Tutup">×</button>
+          <p className="eyebrow">Terima kasih sudah berbagi</p>
+          <h2 id="donation-modal-title">Dukung proyek ini</h2>
+          <p className="donation-modal-intro">
+            Firman Ringkas gratis tanpa login. Jika rangkuman ini memberkati dan membantu pelayanan Anda, dukungan sukarela Anda membantu biaya server serta kuota AI.
+          </p>
+          <DonationCard onCopy={() => void copyToClipboard(DONATION_ACCOUNT_NUMBER, "✓ Nomor rekening BCA sudah disalin.")} />
+          <button className="danger-link donation-later" type="button" onClick={() => setDonationModalOpen(false)}>Tutup</button>
+        </section>
+      </div>}
 
       {toastMessage && <div className="toast" role="status" aria-live="polite">{toastMessage}</div>}
 

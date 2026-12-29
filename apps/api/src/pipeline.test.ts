@@ -13,8 +13,9 @@ process.env.AI_PROVIDER = "mock";
 process.env.RETAIN_ORIGINAL_AUDIO = "false";
 
 const store = await import("./store.js");
+const { resolveFfmpegExecutable } = await import("./audio.js");
 const { processJob } = await import("./worker.js");
-const { sermonResultSchema } = await import("@firman/contracts");
+const { ensureFormattedWhatsAppText, sermonResultSchema } = await import("@firman/contracts");
 
 after(async () => {
   await rm(testDirectory, { recursive: true, force: true });
@@ -24,7 +25,7 @@ test("pipeline mock mencapai review tetapi mempertahankan audio asli", async () 
   await store.initializeStore();
   const id = randomUUID();
   const audioPath = join(store.directories.audio, `${id}.wav`);
-  await execa("ffmpeg", [
+  await execa(resolveFfmpegExecutable(), [
     "-hide_banner", "-loglevel", "error", "-y",
     "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", audioPath,
   ]);
@@ -32,6 +33,7 @@ test("pipeline mock mencapai review tetapi mempertahankan audio asli", async () 
   const now = new Date().toISOString();
   const job: SermonJob = {
     id,
+    ownerId: null,
     title: "Integration test",
     serviceDate: "2026-08-09",
     speakerHint: null,
@@ -58,19 +60,37 @@ test("pipeline mock mencapai review tetapi mempertahankan audio asli", async () 
   assert.equal(await store.findAudioPath(id), audioPath);
 });
 
-test("edit membatalkan approval dan delete menghapus seluruh job", async () => {
+test("delete menghapus seluruh job dan audionya", async () => {
   const jobs = await store.listJobs();
   const id = jobs[0]?.id;
   assert.ok(id);
-  const approved = await store.approveJob(id);
-  assert.equal(approved.job.reviewStatus, "approved");
-
-  const summary = approved.result!.summary;
-  const edited = await store.updateSummary(id, { ...summary, title: "Judul hasil review" });
-  assert.equal(edited.job.reviewStatus, "pending");
-  assert.equal(edited.job.approvedAt, null);
-  assert.equal(edited.result?.summary.title, "Judul hasil review");
 
   assert.equal(await store.deleteJob(id), true);
   assert.equal(await store.getJob(id), null);
+});
+
+test("format WhatsApp menghasilkan baris baru dan bullet rapi untuk teks satu baris", () => {
+  const baseSummary = {
+    title: "Jangan Khawatir",
+    mainTheme: "Tuhan memelihara umat-Nya.",
+    keyPoints: [
+      { point: "Poin satu", explanation: "Penjelasan satu.", sourceTimestamps: ["00:35", "03:11"] },
+      { point: "Poin dua", explanation: "Penjelasan dua.", sourceTimestamps: ["05:01"] },
+    ],
+    scriptureReferences: [{ reference: "Filipi 4:6", explicitlyMentioned: true }],
+    practicalApplications: ["Berdoa sebelum bertindak."],
+    closingMessage: "Amin.",
+    whatsappText: "*Jangan Khawatir* *Tema:* Tuhan memelihara. - *Poin satu:* Penjelasan satu.",
+    uncertainClaims: [],
+  };
+
+  const formatted = ensureFormattedWhatsAppText(baseSummary);
+  assert.match(formatted, /\*Ringkasan Khotbah: Jangan Khawatir\*\n\n\*Tema Utama:\*\n/);
+  assert.match(formatted, /\n- \*Poin satu:\* Penjelasan satu\. \(00:35, 03:11\)\n/);
+  assert.match(formatted, /\n- \*Poin dua:\* Penjelasan dua\. \(05:01\)\n/);
+  assert.match(formatted, /\n\n\*Ayat Utama:\*\nFilipi 4:6/);
+  assert.match(formatted, /\n\n\*Penerapan Praktis:\*\n- Berdoa sebelum bertindak\./);
+
+  const customMultiline = "*Judul Custom*\n\n- Poin manual";
+  assert.equal(ensureFormattedWhatsAppText({ ...baseSummary, whatsappText: customMultiline }), customMultiline);
 });

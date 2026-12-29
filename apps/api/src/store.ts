@@ -1,7 +1,15 @@
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { sermonJobDetailSchema, type SermonJob, type SermonJobDetail, type SermonResult, type SermonSummary } from "@firman/contracts";
+import { sermonJobDetailSchema, type SermonJob, type SermonJobDetail, type SermonResult } from "@firman/contracts";
 import { config } from "./config.js";
+
+const ACTIVE_STATUSES = new Set<SermonJob["status"]>([
+  "uploaded",
+  "preparing_audio",
+  "transcribing",
+  "classifying",
+  "summarizing",
+]);
 
 export const directories = {
   root: config.dataDirectory,
@@ -47,13 +55,19 @@ export async function getJob(id: string): Promise<SermonJobDetail | null> {
   }
 }
 
-export async function listJobs(): Promise<SermonJob[]> {
+export async function listJobs(ownerId?: string | null): Promise<SermonJob[]> {
   const files = (await readdir(directories.jobs)).filter((file) => file.endsWith(".json"));
   const details = await Promise.all(files.map((file) => getJob(file.slice(0, -5))));
   return details
     .filter((detail): detail is SermonJobDetail => detail !== null)
     .map((detail) => detail.job)
+    .filter((job) => ownerId === undefined || job.ownerId === ownerId)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function countActiveJobsForOwner(ownerId: string | null): Promise<number> {
+  const jobs = await listJobs(ownerId);
+  return jobs.filter((job) => ACTIVE_STATUSES.has(job.status)).length;
 }
 
 export async function updateJob(id: string, patch: Partial<Omit<SermonJob, "id" | "createdAt">>) {
@@ -89,28 +103,6 @@ export async function saveResult(id: string, result: SermonResult) {
   await writeDetail(detail);
 }
 
-export async function updateSummary(id: string, summary: SermonSummary) {
-  const detail = await getJob(id);
-  if (!detail?.result) throw new Error("Hasil rangkuman belum tersedia.");
-  detail.result = { ...detail.result, summary };
-  detail.job = { ...detail.job, reviewStatus: "pending", approvedAt: null, updatedAt: new Date().toISOString() };
-  await writeDetail(detail);
-  return detail;
-}
-
-export async function approveJob(id: string) {
-  const detail = await getJob(id);
-  if (!detail?.result) throw new Error("Hasil rangkuman belum tersedia.");
-  const now = new Date().toISOString();
-  detail.job = { ...detail.job, reviewStatus: "approved", approvedAt: now, updatedAt: now };
-  await writeDetail(detail);
-  if (!config.retainOriginalAudio && detail.job.analysisProvider === "gemini") {
-    const audioPath = await findAudioPath(id);
-    if (audioPath) await unlink(audioPath);
-  }
-  return detail;
-}
-
 export async function findAudioPath(id: string) {
   jobPath(id); // Validasi sebelum menggunakan ID sebagai prefix file.
   const match = (await readdir(directories.audio)).find((file) => file.startsWith(`${id}.`));
@@ -131,4 +123,24 @@ export async function deleteJob(id: string) {
       .map((file) => unlink(join(directoryIndex === 0 ? directories.audio : directories.processed, file)))),
   ]);
   return true;
+}
+
+/** Remove expired jobs and orphaned audio/processed files older than ttlHours. */
+export async function purgeExpiredJobs(ttlHours: number, isActive?: (id: string) => boolean): Promise<number> {
+  if (ttlHours <= 0) return 0;
+  const cutoff = Date.now() - ttlHours * 3_600_000;
+  const files = (await readdir(directories.jobs)).filter((file) => file.endsWith(".json"));
+  let purged = 0;
+
+  for (const file of files) {
+    const id = file.slice(0, -5);
+    if (isActive?.(id)) continue;
+    const detail = await getJob(id).catch(() => null);
+    if (!detail) continue;
+    const timestamp = Date.parse(detail.job.updatedAt || detail.job.createdAt);
+    if (Number.isFinite(timestamp) && timestamp < cutoff) {
+      if (await deleteJob(id)) purged += 1;
+    }
+  }
+  return purged;
 }

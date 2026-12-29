@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { SermonJob, SermonJobDetail, SermonSummary } from "@firman/contracts";
+import { ensureFormattedWhatsAppText, type SermonJob, type SermonJobDetail, type SermonSummary, type ServiceLimits } from "@firman/contracts";
 
 type RecorderState = "idle" | "recording" | "recorded";
 
@@ -13,8 +13,27 @@ const statusLabel: Record<SermonJob["status"], string> = {
   failed: "Gagal",
 };
 
+const stageCeiling: Record<SermonJob["status"], number> = {
+  uploaded: 14,
+  preparing_audio: 34,
+  transcribing: 54,
+  classifying: 74,
+  summarizing: 96,
+  ready_for_review: 100,
+  failed: 100,
+};
+
+function isJobProcessing(status: SermonJob["status"]): boolean {
+  return status !== "ready_for_review" && status !== "failed";
+}
+
 function formatDuration(seconds: number) {
   return `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function prepareDraft(summary: SermonSummary | null): SermonSummary | null {
+  if (!summary) return null;
+  return { ...summary, whatsappText: ensureFormattedWhatsAppText(summary) };
 }
 
 export function App() {
@@ -25,19 +44,41 @@ export function App() {
   const [audioBlob, setAudioBlob] = useState<Blob | null>(null);
   const [file, setFile] = useState<File | null>(null);
   const [jobs, setJobs] = useState<SermonJob[]>([]);
-  const [selected, setSelected] = useState<SermonJobDetail | null>(null);
-  const [draft, setDraft] = useState<SermonSummary | null>(null);
-  const [destination, setDestination] = useState("");
-  const [detailMessage, setDetailMessage] = useState("");
+  const [animatedProgress, setAnimatedProgress] = useState<Record<string, number>>({});
+  const [openPanels, setOpenPanels] = useState<SermonJobDetail[]>([]);
+  const [draftsById, setDraftsById] = useState<Record<string, SermonSummary>>({});
+  const [panelMessages, setPanelMessages] = useState<Record<string, string>>({});
+  const [limits, setLimits] = useState<ServiceLimits | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const jobsSectionRef = useRef<HTMLElement | null>(null);
+  const previousStatusesRef = useRef<Map<string, SermonJob["status"]>>(new Map());
+  const initializedJobsRef = useRef(false);
+  const autoOpenedIdsRef = useRef<Set<string>>(new Set());
 
   const previewSource = file ?? audioBlob;
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
+  function showToast(text: string) {
+    setToastMessage(text);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3_000);
+  }
 
   useEffect(() => {
     if (!previewSource) { setPreviewUrl(null); return; }
@@ -53,23 +94,174 @@ export function App() {
     return () => window.removeEventListener("beforeunload", warnBeforeLeaving);
   }, [recorderState]);
 
+  function pushPanel(detail: SermonJobDetail) {
+    setOpenPanels((current) => [...current.filter((item) => item.job.id !== detail.job.id), detail]);
+    if (detail.result) {
+      const prepared = prepareDraft(detail.result.summary);
+      if (prepared) {
+        setDraftsById((current) => (current[detail.job.id] ? current : { ...current, [detail.job.id]: prepared }));
+      }
+    }
+    setPanelMessages((current) => ({ ...current, [detail.job.id]: "" }));
+  }
+
+  function closePanel(jobId: string) {
+    setOpenPanels((current) => current.filter((item) => item.job.id !== jobId));
+  }
+
   useEffect(() => {
-    let active = true;
-    async function refresh() {
+    if (openPanels.length === 0) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        const top = openPanels[openPanels.length - 1];
+        if (top) closePanel(top.job.id);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [openPanels]);
+
+  useEffect(() => {
+    let disposed = false;
+    let timerId: number | undefined;
+    const inFlightAutoFetch = new Set<string>();
+
+    async function fetchAndStackCompleted(jobId: string) {
+      if (inFlightAutoFetch.has(jobId)) return;
+      inFlightAutoFetch.add(jobId);
+      try {
+        const response = await fetch(`/api/jobs/${jobId}`);
+        if (!response.ok || disposed) return;
+        const detail = await response.json() as SermonJobDetail;
+        if (!disposed) {
+          autoOpenedIdsRef.current.add(jobId);
+          pushPanel(detail);
+        }
+      } catch {
+        /* Abaikan error jaringan sementara; polling berikutnya akan mencoba lagi. */
+      } finally {
+        inFlightAutoFetch.delete(jobId);
+      }
+    }
+
+    async function refresh(): Promise<SermonJob[] | null> {
       try {
         const response = await fetch("/api/jobs");
         if (response.status === 401) {
-          if (active) setAuthState("required");
-          return;
+          if (!disposed) setAuthState("required");
+          return null;
         }
         const data = await response.json();
-        if (active) { setJobs(data.jobs ?? []); setAuthState("authenticated"); }
-      } catch { /* Status sebelumnya tetap ditampilkan saat koneksi terputus. */ }
+        const nextJobs = (data.jobs ?? []) as SermonJob[];
+        if (disposed) return null;
+
+        if (!initializedJobsRef.current) {
+          const initialMap = new Map<string, SermonJob["status"]>();
+          for (const job of nextJobs) initialMap.set(job.id, job.status);
+          previousStatusesRef.current = initialMap;
+          initializedJobsRef.current = true;
+        } else {
+          const nextMap = new Map<string, SermonJob["status"]>();
+          for (const job of nextJobs) {
+            const prevStatus = previousStatusesRef.current.get(job.id);
+            nextMap.set(job.id, job.status);
+            const justCompleted = job.status === "ready_for_review" && prevStatus !== "ready_for_review";
+            if (justCompleted && !autoOpenedIdsRef.current.has(job.id)) {
+              void fetchAndStackCompleted(job.id);
+            }
+          }
+          previousStatusesRef.current = nextMap;
+        }
+
+        setJobs(nextJobs);
+        setAuthState("authenticated");
+        if (!limits) {
+          void fetch("/api/limits").then((res) => (res.ok ? res.json() : null)).then((info: ServiceLimits | null) => {
+            if (!disposed && info) setLimits(info);
+          }).catch(() => undefined);
+        }
+        return nextJobs;
+      } catch {
+        /* Status sebelumnya tetap ditampilkan saat koneksi terputus. */
+        return null;
+      }
     }
-    void refresh();
-    const timer = window.setInterval(refresh, 3_000);
-    return () => { active = false; window.clearInterval(timer); };
+
+    async function poll() {
+      const nextJobs = await refresh();
+      if (disposed) return;
+      const anyActive = nextJobs?.some((job) => isJobProcessing(job.status)) ?? false;
+      timerId = window.setTimeout(() => void poll(), anyActive ? 1_000 : 3_000);
+    }
+
+    void poll();
+    return () => {
+      disposed = true;
+      if (timerId !== undefined) window.clearTimeout(timerId);
+    };
   }, []);
+
+  useEffect(() => {
+    const needsAnimation = jobs.some((job) => {
+      if (job.status === "failed") return false;
+      const current = animatedProgress[job.id];
+      if (job.status === "ready_for_review") {
+        return current !== undefined && current < 100;
+      }
+      return isJobProcessing(job.status);
+    });
+    if (!needsAnimation) return;
+
+    const timer = window.setInterval(() => {
+      setAnimatedProgress((prev) => {
+        let changed = false;
+        const next = { ...prev };
+
+        for (const job of jobs) {
+          if (job.status === "failed") continue;
+
+          const existing = prev[job.id];
+          if (job.status === "ready_for_review") {
+            if (existing !== undefined && existing < 100) {
+              const step = Math.max(4, (100 - existing) * 0.45);
+              next[job.id] = existing + step >= 99.5 ? 100 : existing + step;
+              changed = true;
+            }
+            continue;
+          }
+
+          const baseline = existing ?? (job.status === "uploaded" ? 0 : Math.max(0, job.progress - 6));
+          const ceiling = Math.min(97, Math.max(job.progress, stageCeiling[job.status]));
+          let updated = baseline;
+
+          if (baseline < job.progress) {
+            updated = Math.min(job.progress, baseline + Math.max(1.2, (job.progress - baseline) * 0.3));
+          } else if (baseline < ceiling) {
+            updated = Math.min(ceiling, baseline + Math.max(0.28, (ceiling - baseline) * 0.06));
+          }
+
+          if (existing === undefined || Math.abs(updated - existing) > 0.01) {
+            next[job.id] = updated;
+            changed = true;
+          }
+        }
+
+        return changed ? next : prev;
+      });
+    }, 100);
+
+    return () => window.clearInterval(timer);
+  }, [jobs, animatedProgress]);
+
+  function getDisplayProgress(job: SermonJob): number {
+    if (job.status === "failed") return job.progress;
+    const animated = animatedProgress[job.id];
+    if (job.status === "ready_for_review") {
+      return animated !== undefined ? Math.round(animated) : 100;
+    }
+    if (animated !== undefined) return Math.min(99, Math.round(animated));
+    return job.status === "uploaded" ? 0 : job.progress;
+  }
 
   async function login(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -84,110 +276,106 @@ export function App() {
     if (!response.ok) return setLoginError(body.message ?? "Login gagal.");
     setAuthState("authenticated");
     const jobsResponse = await fetch("/api/jobs");
-    if (jobsResponse.ok) setJobs((await jobsResponse.json()).jobs ?? []);
+    if (jobsResponse.ok) {
+      const initialJobs = ((await jobsResponse.json()).jobs ?? []) as SermonJob[];
+      const map = new Map<string, SermonJob["status"]>();
+      for (const job of initialJobs) map.set(job.id, job.status);
+      previousStatusesRef.current = map;
+      initializedJobsRef.current = true;
+      setJobs(initialJobs);
+    }
   }
 
   async function openJob(job: SermonJob) {
     try {
       const response = await fetch(`/api/jobs/${job.id}`);
-      const detail = await response.json();
+      const detail = await response.json() as SermonJobDetail & { message?: string };
       if (!response.ok) throw new Error(detail.message);
-      setSelected(detail);
-      setDraft(detail.result?.summary ?? null);
-      setDetailMessage("");
+      if (detail.result) autoOpenedIdsRef.current.add(detail.job.id);
+      pushPanel(detail);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Detail tidak dapat dibuka.");
     }
   }
 
+  const pendingPanelIds = openPanels
+    .filter((panel) => !panel.result && !panel.job.error)
+    .map((panel) => panel.job.id)
+    .join(",");
+
   useEffect(() => {
-    if (!selected || selected.result || selected.job.error) return;
-    const id = selected.job.id;
+    if (!pendingPanelIds) return;
+    const ids = pendingPanelIds.split(",").filter(Boolean);
     const timer = window.setInterval(async () => {
-      const response = await fetch(`/api/jobs/${id}`).catch(() => null);
-      if (!response?.ok) return;
-      const detail = await response.json() as SermonJobDetail;
-      setSelected(detail);
-      if (detail.result) setDraft(detail.result.summary);
-    }, 2_000);
+      for (const id of ids) {
+        const response = await fetch(`/api/jobs/${id}`).catch(() => null);
+        if (!response?.ok) continue;
+        const detail = await response.json() as SermonJobDetail;
+        setOpenPanels((current) => current.map((item) => (item.job.id === id ? detail : item)));
+        if (detail.result) {
+          autoOpenedIdsRef.current.add(id);
+          const prepared = prepareDraft(detail.result.summary);
+          if (prepared) {
+            setDraftsById((current) => (current[id] ? current : { ...current, [id]: prepared }));
+          }
+        }
+      }
+    }, 1_200);
     return () => window.clearInterval(timer);
-  }, [selected]);
+  }, [pendingPanelIds]);
 
-  async function saveSummary() {
-    if (!selected || !draft) return null;
-    setDetailMessage("Menyimpan perubahan…");
-    const response = await fetch(`/api/jobs/${selected.job.id}/summary`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(draft),
-    });
-    const detail = await response.json();
-    if (!response.ok) throw new Error(detail.message);
-    setSelected(detail);
-    setDraft(detail.result.summary);
-    setDetailMessage("Perubahan tersimpan. Persetujuan lama dibatalkan bila isi berubah.");
-    return detail as SermonJobDetail;
-  }
-
-  async function approveSummary() {
-    if (!selected || !draft) return;
+  async function copyToClipboard(text: string, feedback: string) {
     try {
-      const saved = await saveSummary();
-      const response = await fetch(`/api/jobs/${saved?.job.id ?? selected.job.id}/approve`, { method: "POST" });
-      const detail = await response.json();
-      if (!response.ok) throw new Error(detail.message);
-      setSelected(detail);
-      setDraft(detail.result.summary);
-      setDetailMessage("Rangkuman disetujui dan siap dibagikan.");
-    } catch (error) {
-      setDetailMessage(error instanceof Error ? error.message : "Persetujuan gagal.");
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
     }
+    showToast(feedback);
   }
 
-  async function shareToGroup() {
-    if (!selected?.result || selected.job.reviewStatus !== "approved") return;
-    const text = selected.result.summary.whatsappText;
-    if (navigator.share) {
-      await navigator.share({ title: selected.result.summary.title, text }).catch(() => undefined);
-    } else {
-      window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, "_blank", "noopener,noreferrer");
-    }
-  }
-
-  async function sendAutomatically() {
-    if (!selected) return;
-    setDetailMessage("Mengirim melalui WhatsApp Cloud API…");
-    try {
-      const response = await fetch(`/api/jobs/${selected.job.id}/share/whatsapp`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ destination }),
-      });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.message);
-      setDetailMessage(`Pesan terkirim. ID: ${body.messageId}`);
-    } catch (error) {
-      setDetailMessage(error instanceof Error ? error.message : "Pengiriman gagal.");
-    }
-  }
-
-  async function retryJob() {
-    if (!selected) return;
-    const response = await fetch(`/api/jobs/${selected.job.id}/retry`, { method: "POST" });
+  async function retryJob(jobId: string) {
+    const response = await fetch(`/api/jobs/${jobId}/retry`, { method: "POST" });
     const body = await response.json();
-    if (!response.ok) return setDetailMessage(body.message);
-    setSelected({ job: body.job, result: null });
-    setDraft(null);
-    setDetailMessage("Pemrosesan dimulai ulang.");
+    if (!response.ok) {
+      setPanelMessages((current) => ({ ...current, [jobId]: body.message }));
+      return;
+    }
+    autoOpenedIdsRef.current.delete(jobId);
+    previousStatusesRef.current.set(jobId, body.job.status);
+    setAnimatedProgress((current) => ({ ...current, [jobId]: 0 }));
+    setJobs((current) => current.map((item) => (item.id === jobId ? body.job : item)));
+    setOpenPanels((current) => current.map((item) => (item.job.id === jobId ? { job: body.job, result: null } : item)));
+    setDraftsById((current) => {
+      const next = { ...current };
+      delete next[jobId];
+      return next;
+    });
+    setPanelMessages((current) => ({ ...current, [jobId]: "Pemrosesan dimulai ulang." }));
   }
 
-  async function deleteSelectedJob() {
-    if (!selected || !window.confirm("Hapus job, rangkuman, dan audio yang masih tersimpan? Tindakan ini tidak dapat dibatalkan.")) return;
-    const response = await fetch(`/api/jobs/${selected.job.id}`, { method: "DELETE" });
-    if (!response.ok) return setDetailMessage("Rekaman gagal dihapus.");
-    setJobs((current) => current.filter((job) => job.id !== selected.job.id));
-    setSelected(null);
-    setDraft(null);
+  async function deleteJobById(jobId: string) {
+    if (!window.confirm("Hapus job, rangkuman, dan audio yang masih tersimpan? Tindakan ini tidak dapat dibatalkan.")) return;
+    const response = await fetch(`/api/jobs/${jobId}`, { method: "DELETE" });
+    if (!response.ok) {
+      setPanelMessages((current) => ({ ...current, [jobId]: "Rekaman gagal dihapus." }));
+      return;
+    }
+    autoOpenedIdsRef.current.delete(jobId);
+    previousStatusesRef.current.delete(jobId);
+    setJobs((current) => current.filter((job) => job.id !== jobId));
+    closePanel(jobId);
+    setDraftsById((current) => {
+      const next = { ...current };
+      delete next[jobId];
+      return next;
+    });
   }
 
   useEffect(() => {
@@ -234,6 +422,9 @@ export function App() {
     const form = event.currentTarget;
     const selectedAudio = file ?? (audioBlob ? new File([audioBlob], `khotbah-${Date.now()}.webm`, { type: audioBlob.type }) : null);
     if (!selectedAudio) return setMessage("Rekam atau pilih berkas audio terlebih dahulu.");
+    if (limits && selectedAudio.size > limits.maxUploadMb * 1024 * 1024) {
+      return setMessage(`Ukuran audio melebihi batas ${limits.maxUploadMb} MB.`);
+    }
 
     const data = new FormData(form);
     data.set("audio", selectedAudio);
@@ -243,13 +434,17 @@ export function App() {
       const response = await fetch("/api/jobs", { method: "POST", body: data });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message);
-      setJobs((current) => [body.job, ...current]);
-      setMessage("Rekaman berhasil masuk antrean pemrosesan.");
+      const createdJob = body.job as SermonJob;
+      previousStatusesRef.current.set(createdJob.id, createdJob.status);
+      setAnimatedProgress((current) => ({ ...current, [createdJob.id]: 0 }));
+      setJobs((current) => [createdJob, ...current]);
       setAudioBlob(null);
       setFile(null);
       setRecorderState("idle");
       setSeconds(0);
       form.reset();
+      showToast("✓ Rekaman berhasil masuk antrean pemrosesan.");
+      jobsSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "Upload gagal.");
     } finally {
@@ -264,6 +459,8 @@ export function App() {
     <label>Kata sandi<input name="password" type="password" autoComplete="current-password" required autoFocus /></label>
     <button className="submit">MASUK →</button>{loginError && <p className="message">{loginError}</p>}
   </form></main>;
+
+  const topPanel = openPanels[openPanels.length - 1];
 
   return (
     <main>
@@ -304,61 +501,151 @@ export function App() {
             <label>Nama pengkhotbah <em>opsional</em><input name="speakerHint" placeholder="Pdt. ..." /></label>
             <label className="consent"><input name="consent" type="checkbox" required /> Saya memiliki izin untuk merekam dan memproses audio ini.</label>
             <button className="submit" disabled={submitting || recorderState === "recording"}>{submitting ? "MENGUNGGAH…" : "PROSES REKAMAN →"}</button>
+            <p className="rules-note">
+              {limits
+                ? `Maks. ${limits.maxUploadMb} MB · Maks. ${limits.maxActiveJobsPerUser} proses aktif per pengguna (${limits.maxUploadsPerHour}/jam) · Audio dihapus otomatis setelah selesai · Ringkasan tersimpan ${limits.jobTtlHours} jam.`
+                : "Audio asli dihapus otomatis setelah selesai diringkas. Tidak perlu login."}
+            </p>
             {message && <p className="message" role="status">{message}</p>}
           </div>
         </form>
       </section>
 
-      <section className="jobs">
+      <section className="jobs" id="ruang-kerja" ref={jobsSectionRef}>
         <div className="section-heading"><span>02</span><h2>Ruang kerja</h2><p>{jobs.length} rekaman</p></div>
         {jobs.length === 0 ? <div className="empty"><b>Belum ada rekaman.</b><p>Rekaman pertama Anda akan tampil di sini dan bergerak melalui proses transkripsi, pemilahan, serta rangkuman.</p></div> : (
-          <div className="job-list">{jobs.map((job) => <article className="job" key={job.id} onClick={() => void openJob(job)} tabIndex={0} onKeyDown={(event) => event.key === "Enter" && void openJob(job)}>
-            <div><small>{new Date(job.serviceDate).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })}</small><h3>{job.title}</h3><p>{job.speakerHint || "Pembicara akan dideteksi"}</p></div>
-            <div className="status"><span>{job.progress}%</span><progress value={job.progress} max="100" /><b>{statusLabel[job.status]}</b></div>
-          </article>)}</div>
+          <div className="job-list">{jobs.map((job) => {
+            const processing = isJobProcessing(job.status);
+            const displayProgress = getDisplayProgress(job);
+            return (
+              <article className="job" key={job.id} onClick={() => void openJob(job)} tabIndex={0} onKeyDown={(event) => event.key === "Enter" && void openJob(job)}>
+                <div><small>{new Date(job.serviceDate).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" })}</small><h3>{job.title}</h3><p>{job.speakerHint || "Pembicara akan dideteksi"}</p></div>
+                <div className="status">
+                  <span>{displayProgress}%</span>
+                  <div className="progress-track" role="progressbar" aria-valuenow={displayProgress} aria-valuemin={0} aria-valuemax={100}>
+                    <div className={`progress-fill ${processing ? "active" : ""}`} style={{ width: `${displayProgress}%` }} />
+                  </div>
+                  <b className="status-text">
+                    {processing && <span className="spinner" aria-hidden="true" />}
+                    {statusLabel[job.status]}
+                  </b>
+                </div>
+              </article>
+            );
+          })}</div>
         )}
       </section>
 
-      {selected && <div className="detail-backdrop" role="presentation" onMouseDown={() => setSelected(null)}>
-        <section className="detail" role="dialog" aria-modal="true" aria-labelledby="detail-title" onMouseDown={(event) => event.stopPropagation()}>
-          <button className="detail-close" onClick={() => { setSelected(null); setDraft(null); }} aria-label="Tutup">×</button>
-          <p className="eyebrow">Hasil analisis · {statusLabel[selected.job.status]}</p>
-          {selected.job.analysisProvider === "mock" && <div className="mock-warning"><b>MODE SIMULASI</b><span>Ini bukan transkripsi audio. Aktifkan Gemini dan unggah ulang rekaman.</span></div>}
-          <h2 id="detail-title">{selected.result?.summary.title || selected.job.title}</h2>
-          {selected.job.error && <div className="error-box"><b>Pemrosesan belum berhasil</b><p>{selected.job.error}</p><button className="button-outline" onClick={() => void retryJob()}>COBA LAGI</button></div>}
-          {!selected.result && !selected.job.error && <div className="processing-box"><progress value={selected.job.progress} max="100" /><p>{selected.job.progress}% · Anda boleh menutup panel ini. Pemrosesan tetap berjalan.</p></div>}
-          {selected.result && draft && <>
-            <div className={`review-state ${selected.job.reviewStatus}`}><b>{selected.job.reviewStatus === "approved" ? "✓ SUDAH DISETUJUI" : "MENUNGGU PERSETUJUAN"}</b><span>Periksa isi dan timestamp sebelum dibagikan.</span></div>
-            {selected.job.reviewStatus === "pending" && <button className="reprocess-link" onClick={() => void retryJob()}>Hasil tidak lengkap? Proses ulang audio</button>}
-            <label className="editor-field">Judul rangkuman<input value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-            <div className="theme"><span>Tema utama</span><p>{selected.result.summary.mainTheme}</p></div>
-            <label className="editor-field">Tema utama<textarea value={draft.mainTheme} onChange={(event) => setDraft({ ...draft, mainTheme: event.target.value })} /></label>
-            <h3>Poin-poin penting</h3>
-            <ol className="key-points">{draft.keyPoints.map((item, index) => <li key={index}>
-              <input aria-label={`Poin ${index + 1}`} value={item.point} onChange={(event) => setDraft({ ...draft, keyPoints: draft.keyPoints.map((point, pointIndex) => pointIndex === index ? { ...point, point: event.target.value } : point) })} />
-              <textarea aria-label={`Penjelasan poin ${index + 1}`} value={item.explanation} onChange={(event) => setDraft({ ...draft, keyPoints: draft.keyPoints.map((point, pointIndex) => pointIndex === index ? { ...point, explanation: event.target.value } : point) })} />
-              <small>{item.sourceTimestamps.join(" · ")}</small>
-            </li>)}</ol>
-            {!!selected.result.summary.scriptureReferences.length && <><h3>Referensi Alkitab</h3><div className="scriptures">{selected.result.summary.scriptureReferences.map((item) => <span key={item.reference}>{item.reference}{!item.explicitlyMentioned && " (?)"}</span>)}</div></>}
-            <h3>Siap dibagikan</h3>
-            <textarea className="whatsapp-copy" value={draft.whatsappText} onChange={(event) => setDraft({ ...draft, whatsappText: event.target.value })} />
-            <div className="review-actions"><button className="button-outline" onClick={() => void saveSummary()}>SIMPAN DRAF</button><button className="submit" onClick={() => void approveSummary()}>SETUJUI RANGKUMAN</button></div>
-            {detailMessage && <p className="message" role="status">{detailMessage}</p>}
-            <div className="share-panel">
-              <button className="whatsapp-button" disabled={selected.job.reviewStatus !== "approved"} onClick={() => void shareToGroup()}>BAGIKAN KE GRUP WHATSAPP</button>
-              <p>Membuka pemilih WhatsApp; Anda menentukan grup tujuan. Ini jalur yang paling kompatibel untuk grup biasa.</p>
-              <div className="automatic-share"><input value={destination} onChange={(event) => setDestination(event.target.value)} placeholder="Nomor tujuan, contoh 62812…" /><button disabled={selected.job.reviewStatus !== "approved"} onClick={() => void sendAutomatically()}>KIRIM OTOMATIS</button></div>
-              <small>Pengiriman otomatis memakai Cloud API resmi dan memerlukan akun serta penerima yang memenuhi kebijakan Meta.</small>
-            </div>
-            <details><summary>Lihat transkrip dan klasifikasi</summary><div className="segments">{selected.result.segments.map((segment, index) => <div className={segment.relevantToSermon ? "relevant" : "excluded"} key={`${segment.startSeconds}-${index}`}>
-              <time>{formatDuration(Math.round(segment.startSeconds))}</time><b>{segment.speaker}</b><em>{segment.type}</em><p>{segment.text}</p>
-            </div>)}</div></details>
-          </>}
-          <button className="danger-link" onClick={() => void deleteSelectedJob()}>Hapus rekaman dan seluruh hasilnya</button>
-        </section>
+      {openPanels.length > 0 && <div className="detail-backdrop" role="presentation" onMouseDown={() => { if (topPanel) closePanel(topPanel.job.id); }}>
+        {openPanels.map((panel, index) => {
+          const job = jobs.find((item) => item.id === panel.job.id) ?? panel.job;
+          const processing = isJobProcessing(job.status);
+          const displayProgress = getDisplayProgress(job);
+          const draft = draftsById[job.id] ?? (panel.result ? prepareDraft(panel.result.summary) : null);
+          const stackDepth = openPanels.length - 1 - index;
+          const detailMessage = panelMessages[job.id];
+
+          return (
+            <section
+              key={job.id}
+              className={`detail ${stackDepth > 0 ? "stacked-behind" : ""}`}
+              style={{
+                zIndex: 21 + index,
+                ["--stack-depth" as string]: stackDepth,
+              }}
+              role="dialog"
+              aria-modal={stackDepth === 0}
+              aria-labelledby={`detail-title-${job.id}`}
+              onMouseDown={(event) => event.stopPropagation()}
+            >
+              <button className="detail-close" onClick={() => closePanel(job.id)} aria-label="Tutup">×</button>
+              <p className="eyebrow">
+                Hasil analisis{openPanels.length > 1 ? ` · Tumpukan ${index + 1}/${openPanels.length}` : ""} · {statusLabel[job.status]}
+              </p>
+              {job.analysisProvider === "mock" && <div className="mock-warning"><b>MODE SIMULASI</b><span>Ini bukan transkripsi audio. Aktifkan Gemini dan unggah ulang rekaman.</span></div>}
+              <h2 id={`detail-title-${job.id}`}>{panel.result?.summary.title || job.title}</h2>
+              {job.error && <div className="error-box"><b>Pemrosesan belum berhasil</b><p>{job.error}</p><button className="button-outline" onClick={() => void retryJob(job.id)}>COBA LAGI</button></div>}
+              {!panel.result && !job.error && <div className="processing-box">
+                <div className="progress-track light" role="progressbar" aria-valuenow={displayProgress} aria-valuemin={0} aria-valuemax={100}>
+                  <div className={`progress-fill ${processing ? "active" : ""}`} style={{ width: `${displayProgress}%` }} />
+                </div>
+                <p className="processing-caption">
+                  {processing && <span className="spinner dark" aria-hidden="true" />}
+                  <span>{displayProgress}% · {statusLabel[job.status]}. Anda boleh menutup panel ini.</span>
+                </p>
+              </div>}
+              {panel.result && draft && <>
+                <h3 className="first-heading">Siap dibagikan</h3>
+                <textarea
+                  className="whatsapp-copy"
+                  value={draft.whatsappText}
+                  onChange={(event) => {
+                    setDraftsById((current) => ({
+                      ...current,
+                      [job.id]: { ...draft, whatsappText: event.target.value },
+                    }));
+                  }}
+                />
+                <div className="share-actions">
+                  <button className="button-outline" type="button" onClick={() => void copyToClipboard(draft.whatsappText, "✓ Teks sudah disalin ke clipboard")}>SALIN TEKS</button>
+                  <a className="whatsapp-button" href={`https://wa.me/?text=${encodeURIComponent(draft.whatsappText)}`} target="_blank" rel="noopener noreferrer">BAGIKAN KE WHATSAPP →</a>
+                </div>
+                <p className="share-hint">Membuka WhatsApp melalui tautan khusus (wa.me) dengan teks ringkasan terisi otomatis untuk dikirim ke chat pribadi atau grup.</p>
+                <button className="reprocess-link" onClick={() => void retryJob(job.id)}>Hasil tidak lengkap? Proses ulang audio</button>
+                {detailMessage && <p className="message" role="status">{detailMessage}</p>}
+                <div className="theme"><span>Tema utama</span><p>{panel.result.summary.mainTheme}</p></div>
+                <h3>Poin-poin penting</h3>
+                <ol className="key-points">{panel.result.summary.keyPoints.map((item, pointIndex) => <li key={pointIndex}>
+                  <b>{item.point}</b>
+                  <p>{item.explanation}</p>
+                  <small>{item.sourceTimestamps.join(" · ")}</small>
+                </li>)}</ol>
+                {!!panel.result.summary.scriptureReferences.length && <><h3>Referensi Alkitab</h3><div className="scriptures">{panel.result.summary.scriptureReferences.map((item) => <span key={item.reference}>{item.reference}{!item.explicitlyMentioned && " (?)"}</span>)}</div></>}
+                <details><summary>Lihat transkrip dan klasifikasi</summary><div className="segments">{panel.result.segments.map((segment, segmentIndex) => <div className={segment.relevantToSermon ? "relevant" : "excluded"} key={`${segment.startSeconds}-${segmentIndex}`}>
+                  <time>{formatDuration(Math.round(segment.startSeconds))}</time><b>{segment.speaker}</b><em>{segment.type}</em><p>{segment.text}</p>
+                </div>)}</div></details>
+              </>}
+              <button className="danger-link" onClick={() => void deleteJobById(job.id)}>Hapus rekaman dan seluruh hasilnya</button>
+            </section>
+          );
+        })}
       </div>}
 
-      <footer><b>FIRMAN RINGKAS</b><p>Dibangun untuk menjaga pesan, bukan menggantikannya.</p><span>Privasi · Persetujuan · Akurasi</span></footer>
+      <section className="support" id="donasi">
+        <div className="section-heading"><span>03</span><h2>Dukung proyek ini</h2><p>Donasi sukarela</p></div>
+        <div className="support-grid">
+          <div className="support-copy">
+            <b>Firman Ringkas tersedia gratis tanpa login.</b>
+            <p>Jika alat ini membantu pelayanan dan jemaat Anda, Anda dapat mengirimkan dukungan sukarela untuk membantu biaya server serta kuota AI.</p>
+          </div>
+          <div className="donation-card">
+            <span className="bank-label">Transfer Bank BCA</span>
+            <strong className="account-number">2870435960</strong>
+            <p className="account-name">a.n. Daniel Dwipaskawijaya Kamasi</p>
+            <button
+              className="button-outline"
+              type="button"
+              onClick={() => void copyToClipboard("2870435960", "✓ Nomor rekening BCA sudah disalin.")}
+            >
+              SALIN NOMOR REKENING
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {toastMessage && <div className="toast" role="status" aria-live="polite">{toastMessage}</div>}
+
+      <footer>
+        <b>FIRMAN RINGKAS</b>
+        <p className="credits">
+          Dibuat oleh{" "}
+          <a href="https://www.instagram.com/webshake.id" target="_blank" rel="noopener noreferrer">Webshake ID</a>
+          {" · "}
+          Pembuat:{" "}
+          <a href="https://www.instagram.com/nielnimation" target="_blank" rel="noopener noreferrer">Daniel Kamasi</a>
+        </p>
+        <span>Privasi · Akurasi</span>
+      </footer>
     </main>
   );
 }

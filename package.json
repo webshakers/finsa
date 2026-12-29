@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "npm run build -w @firman/contracts && npm run build -w @firman/api && node scripts/dev.mjs",
     "build": "npm run build -w @firman/contracts && npm run build -w @firman/api && npm run build -w @firman/web",
+    "start": "npm start -w @firman/api",
     "typecheck": "npm run build -w @firman/contracts && npm run typecheck -w @firman/api && npm run typecheck -w @firman/web && npm run typecheck -w @firman/contracts",
     "test": "npm run test -ws --if-present"
   },

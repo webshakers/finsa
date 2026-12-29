@@ -28,34 +28,44 @@ Untuk pengembangan lokal, job disimpan sebagai JSON atomik dan audio disimpan di
 
 Job dan hasil disimpan secara atomik di direktori `data/`. Audio asli otomatis dihapus setelah pemrosesan berhasil kecuali `RETAIN_ORIGINAL_AUDIO=true`; audio yang gagal diproses dipertahankan agar dapat dipulihkan.
 
-## Menjalankan dengan Docker
+## Menjalankan di Staging / Production (tanpa Docker)
 
-Siapkan `.env` dan isi minimal:
+Server API sekaligus melayani hasil build frontend (`apps/web/dist`) dalam satu proses Node.js.
+
+Siapkan `.env` (wajib mengisi `GEMINI_API_KEY` dan `SESSION_SECRET` minimal 32 karakter):
 
 ```env
-ADMIN_PASSWORD=ganti-dengan-password-kuat
-SESSION_SECRET=ganti-dengan-random-string-minimal-32-karakter
+NODE_ENV=production
+PORT=3100
+WEB_ORIGIN=https://domain-anda.com
+TRUST_PROXY=true
 GEMINI_API_KEY=api-key-anda
-WEB_ORIGIN=http://localhost:8080
+SESSION_SECRET=ganti-dengan-random-string-minimal-32-karakter
 ```
 
-Kemudian jalankan:
+Kemudian build dan jalankan:
 
 ```bash
-docker compose up --build -d
+npm install
+npm run build
+NODE_ENV=production npm start
 ```
 
-Aplikasi tersedia di `http://localhost:8080`. Volume `firman_data` menyimpan job dan hasil ketika container diperbarui. Untuk deployment internet, letakkan reverse proxy TLS di depan port tersebut dan ubah `WEB_ORIGIN` ke origin HTTPS yang sebenarnya.
+Aplikasi berjalan di port `3100` (atau nilai `PORT` di `.env`). Untuk deployment internet, letakkan reverse proxy TLS (seperti Nginx, Caddy, atau Cloudflare) di depan port tersebut.
 
-## Keamanan dan privasi
+## Keamanan, privasi, dan aturan pemakaian
 
-- Isi `ADMIN_PASSWORD` untuk mengaktifkan login ruang kerja; produksi mewajibkan `SESSION_SECRET` minimal 32 karakter.
-- Cookie sesi bersifat HTTP-only, SameSite strict, dan secure pada production.
-- API memakai rate limiting dan security headers.
-- Upload dibatasi oleh `MAX_UPLOAD_MB`, divalidasi sebagai audio, dan file terpotong ditolak.
-- Audio asli dihapus setelah berhasil kecuali retensi diaktifkan. Pada kegagalan, audio tetap tersedia untuk retry atau penghapusan manual.
+- **Tanpa login & tanpa database**: Jika `ADMIN_PASSWORD` dikosongkan, pengguna langsung memakai aplikasi tanpa login. Setiap browser otomatis mendapat cookie sesi anonim (`firman_client`, HttpOnly & ditandatangani `SESSION_SECRET`) sehingga rekaman satu pengguna tidak bisa dilihat atau dihapus pengguna lain.
+- **Mode admin opsional**: Isi `ADMIN_PASSWORD` untuk mengaktifkan login ruang kerja; `SESSION_SECRET` minimal 32 karakter wajib diisi di production.
+- **Fair-use & proteksi kuota AI**:
+  - `GEMINI_FALLBACK_MODELS` otomatis mengalihkan ke model cadangan (`gemini-3.5-flash-lite`, `gemini-4-hydrogen`) jika model utama terkena batas kuota `429` atau lonjakan `503`.
+  - `MIN_GEMINI_INTERVAL_MS` memberi jeda antar panggilan AI agar kuota RPM terjaga.
+  - `MAX_ACTIVE_JOBS_PER_USER`, `MAX_UPLOADS_PER_HOUR`, `MAX_QUEUED_JOBS`, dan rate limit per IP mencegah satu pengguna menghabiskan antrean.
+- **Validasi upload & retensi singkat**:
+  - Upload dibatasi oleh `MAX_UPLOAD_MB`, header magic bytes divalidasi sebagai audio asli, dan file terpotong ditolak.
+  - Audio asli dihapus otomatis setelah selesai kecuali `RETAIN_ORIGINAL_AUDIO=true`. Job lama dibersihkan otomatis sesuai `JOB_TTL_HOURS` (default 24 jam).
 - Jangan menjalankan `AI_PROVIDER=mock` untuk rekaman nyata.
 
 ## WhatsApp
 
-Tombol **Bagikan ke grup WhatsApp** memakai share sheet perangkat sehingga pengguna dapat memilih grup biasa. Pengiriman otomatis memakai WhatsApp Cloud API dan hanya diizinkan setelah rangkuman disetujui. Isi `WHATSAPP_ACCESS_TOKEN` dan `WHATSAPP_PHONE_NUMBER_ID` untuk mengaktifkannya. Ketersediaan pengiriman ke grup melalui API resmi bergantung pada eligibility akun Meta; gunakan share sheet bila grup tidak didukung.
+Ringkasan diformat agar langsung rapi saat di-paste ke WhatsApp (baris baru, *tebal*, dan bullet `-`). Anda dapat menyalin teks melalui tombol **Salin teks**, atau menggunakan tombol **Bagikan ke WhatsApp** untuk membuka tautan `https://wa.me/?text=...` dengan teks rangkuman terisi otomatis.

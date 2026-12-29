@@ -7,6 +7,28 @@ import { directories, getJob, saveResult, updateJob } from "./store.js";
 const running = new Set<string>();
 const queued = new Set<string>();
 const queue: Array<{ id: string; inputPath: string }> = [];
+let lastGeminiStartAt = 0;
+
+export function getQueueStats() {
+  return {
+    runningCount: running.size,
+    queuedCount: queue.length,
+    totalPending: running.size + queue.length,
+  };
+}
+
+export function isJobActiveInWorker(id: string): boolean {
+  return running.has(id) || queued.has(id);
+}
+
+async function waitForGeminiPacing() {
+  if (config.aiProvider === "mock" || config.minGeminiIntervalMs <= 0) return;
+  const elapsed = Date.now() - lastGeminiStartAt;
+  if (elapsed < config.minGeminiIntervalMs) {
+    await new Promise((resolve) => setTimeout(resolve, config.minGeminiIntervalMs - elapsed));
+  }
+  lastGeminiStartAt = Date.now();
+}
 
 export function enqueueJob(id: string, inputPath: string) {
   if (running.has(id) || queued.has(id)) return;
@@ -35,16 +57,21 @@ export async function processJob(id: string, inputPath: string) {
     if (!detail) throw new Error("Job tidak ditemukan.");
     await updateJob(id, { status: "preparing_audio", progress: 15, error: null });
     await normalizeAudio(inputPath, processedPath);
-    await updateJob(id, { status: "transcribing", progress: 40 });
-    const result = await analyzeSermon(processedPath, detail.job.speakerHint);
-    await updateJob(id, { status: "summarizing", progress: 90 });
+    await waitForGeminiPacing();
+    await updateJob(id, { status: "transcribing", progress: 30 });
+    const result = await analyzeSermon(processedPath, detail.job.speakerHint, async (status, progress) => {
+      await updateJob(id, { status, progress });
+    });
+    await updateJob(id, { status: "summarizing", progress: 95 });
     await saveResult(id, result);
+    // Hapus audio asli setelah sukses (kecuali retensi diaktifkan) untuk menjaga privasi dan kapasitas disk.
+    if (!config.retainOriginalAudio && detail.job.analysisProvider === "gemini") {
+      await removeIfPresent(inputPath).catch(() => undefined);
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Pemrosesan gagal.";
     await updateJob(id, { status: "failed", error: message }).catch(() => undefined);
   } finally {
     await removeIfPresent(processedPath).catch(() => undefined);
-    // Audio asli dipertahankan sampai pengguna menyetujui hasil. Ini memberi
-    // kesempatan untuk retry bila transkripsi panjang tidak lengkap.
   }
 }

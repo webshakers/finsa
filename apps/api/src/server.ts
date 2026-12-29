@@ -1,8 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { createHash, timingSafeEqual } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { basename, extname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
-import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import cookie from "@fastify/cookie";
@@ -10,38 +11,156 @@ import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
 import Fastify from "fastify";
 import type { SermonJob } from "@firman/contracts";
-import { createJobFieldsSchema, sermonSummarySchema } from "@firman/contracts";
+import { createJobFieldsSchema } from "@firman/contracts";
 import { config } from "./config.js";
-import { removeIfPresent } from "./audio.js";
-import { approveJob, createJob, deleteJob, directories, findAudioPath, getJob, initializeStore, listJobs, resetJobForRetry, updateJob, updateSummary } from "./store.js";
-import { enqueueJob } from "./worker.js";
-import { sendWhatsAppText } from "./whatsapp.js";
+import { removeIfPresent, validateAudioHeader } from "./audio.js";
+import {
+  countActiveJobsForOwner,
+  createJob,
+  deleteJob,
+  directories,
+  findAudioPath,
+  getJob,
+  initializeStore,
+  listJobs,
+  purgeExpiredJobs,
+  resetJobForRetry,
+  updateJob,
+} from "./store.js";
+import { enqueueJob, getQueueStats, isJobActiveInWorker } from "./worker.js";
 
-const app = Fastify({ logger: true });
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const uploadHistory = new Map<string, number[]>();
+const webDistDirectory = resolve(fileURLToPath(new URL("../../web/dist", import.meta.url)));
+const webIndexPath = join(webDistDirectory, "index.html");
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+declare module "fastify" {
+  interface FastifyRequest {
+    ownerId: string | null;
+  }
+}
+
+function getRecentUploadCount(key: string): number {
+  const oneHourAgo = Date.now() - 3_600_000;
+  const recent = (uploadHistory.get(key) ?? []).filter((ts) => ts > oneHourAgo);
+  if (recent.length === 0) uploadHistory.delete(key);
+  else uploadHistory.set(key, recent);
+  return recent.length;
+}
+
+function recordUpload(key: string) {
+  const oneHourAgo = Date.now() - 3_600_000;
+  const recent = (uploadHistory.get(key) ?? []).filter((ts) => ts > oneHourAgo);
+  recent.push(Date.now());
+  uploadHistory.set(key, recent);
+}
+
+function sanitizeFileName(rawName: string | undefined): string {
+  const base = basename(rawName ?? "recording.webm").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return (base || "recording.webm").slice(0, 120);
+}
+
+const app = Fastify({ logger: true, trustProxy: config.trustProxy });
 export { app };
 await initializeStore();
+await purgeExpiredJobs(config.jobTtlHours, isJobActiveInWorker);
+
+const cleanupTimer = config.jobTtlHours > 0
+  ? setInterval(() => {
+    void purgeExpiredJobs(config.jobTtlHours, isJobActiveInWorker).catch((error) => {
+      app.log.error(error, "Gagal membersihkan job kedaluwarsa");
+    });
+  }, 30 * 60_000)
+  : null;
+cleanupTimer?.unref();
+app.addHook("onClose", () => {
+  if (cleanupTimer) clearInterval(cleanupTimer);
+});
 
 await app.register(cors, {
   origin: config.webOrigin,
   credentials: true,
 });
-await app.register(helmet, { contentSecurityPolicy: false });
+await app.register(helmet, {
+  contentSecurityPolicy: {
+    directives: {
+      defaultSrc: ["'self'"],
+      scriptSrc: ["'self'"],
+      styleSrc: ["'self'", "https://fonts.googleapis.com", "'unsafe-inline'"],
+      fontSrc: ["'self'", "https://fonts.gstatic.com"],
+      mediaSrc: ["'self'", "blob:"],
+      imgSrc: ["'self'", "data:"],
+      connectSrc: ["'self'"],
+      objectSrc: ["'none'"],
+      frameAncestors: ["'none'"],
+    },
+  },
+});
 await app.register(rateLimit, { max: 120, timeWindow: "1 minute" });
-await app.register(cookie, { secret: config.sessionSecret || "development-session-secret-not-for-production" });
+await app.register(cookie, { secret: config.sessionSecret });
 await app.register(multipart, {
-  limits: { files: 1, fileSize: config.maxUploadMb * 1024 * 1024 },
+  limits: {
+    files: 1,
+    fields: 10,
+    fieldSize: 8 * 1024,
+    fileSize: config.maxUploadMb * 1024 * 1024,
+  },
 });
 
+app.decorateRequest("ownerId", null);
+
 app.addHook("onRequest", async (request, reply) => {
-  if (!config.adminPassword || request.url === "/health" || request.url === "/api/auth/login") return;
-  const session = request.cookies.firman_session;
-  if (session && request.unsignCookie(session).valid && request.unsignCookie(session).value === "authorized") return;
-  return reply.code(401).send({ message: "Silakan masuk untuk mengakses rekaman." });
+  const pathname = request.url.split("?")[0] ?? "/";
+  if (!pathname.startsWith("/api/") || pathname === "/api/auth/login" || pathname === "/api/auth/logout") {
+    return;
+  }
+
+  if (config.adminPassword) {
+    const session = request.cookies.firman_session;
+    const unsigned = session ? request.unsignCookie(session) : null;
+    if (unsigned?.valid && unsigned.value === "authorized") return;
+    return reply.code(401).send({ message: "Silakan masuk untuk mengakses rekaman." });
+  }
+
+  const rawClientCookie = request.cookies.firman_client;
+  const unsignedClient = rawClientCookie ? request.unsignCookie(rawClientCookie) : null;
+  if (unsignedClient?.valid && UUID_PATTERN.test(unsignedClient.value)) {
+    request.ownerId = unsignedClient.value;
+    return;
+  }
+
+  const freshOwnerId = randomUUID();
+  request.ownerId = freshOwnerId;
+  reply.setCookie("firman_client", freshOwnerId, {
+    path: "/",
+    httpOnly: true,
+    sameSite: "lax",
+    secure: config.isProduction,
+    signed: true,
+    maxAge: 60 * 60 * 24 * 30,
+  });
 });
 
 app.addHook("preValidation", async (request, reply) => {
   const params = request.params as { id?: unknown } | null;
-  if (params?.id !== undefined && (typeof params.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f-]{27}$/i.test(params.id))) {
+  if (params?.id !== undefined && (typeof params.id !== "string" || !UUID_PATTERN.test(params.id))) {
     return reply.code(400).send({ message: "ID job tidak valid." });
   }
 });
@@ -69,19 +188,44 @@ app.post("/api/auth/logout", async (_request, reply) => {
 
 app.get("/health", async () => ({ status: "ok", service: "firman-api" }));
 
-app.get("/api/jobs", async () => ({ jobs: await listJobs() }));
+app.get("/api/limits", async () => ({
+  maxUploadMb: config.maxUploadMb,
+  maxActiveJobsPerUser: config.maxActiveJobsPerUser,
+  maxQueuedJobs: config.maxQueuedJobs,
+  maxUploadsPerHour: config.maxUploadsPerHour,
+  jobTtlHours: config.jobTtlHours,
+  activeOrQueuedJobs: getQueueStats().totalPending,
+}));
+
+app.get("/api/jobs", async (request) => {
+  const ownerFilter = config.adminPassword ? undefined : request.ownerId;
+  return { jobs: await listJobs(ownerFilter) };
+});
 
 app.get<{ Params: { id: string } }>("/api/jobs/:id", async (request, reply) => {
   const detail = await getJob(request.params.id);
-  if (!detail) return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
+  if (!detail || (!config.adminPassword && detail.job.ownerId !== request.ownerId)) {
+    return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
+  }
   return detail;
 });
 
-app.post<{ Params: { id: string } }>("/api/jobs/:id/retry", async (request, reply) => {
+app.post<{ Params: { id: string } }>("/api/jobs/:id/retry", { config: { rateLimit: { max: 4, timeWindow: "1 minute" } } }, async (request, reply) => {
   const detail = await getJob(request.params.id);
-  if (!detail) return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
-  if (detail.job.reviewStatus === "approved" || (detail.job.status !== "failed" && detail.job.status !== "ready_for_review")) {
-    return reply.code(409).send({ message: "Pekerjaan masih diproses atau sudah disetujui." });
+  if (!detail || (!config.adminPassword && detail.job.ownerId !== request.ownerId)) {
+    return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
+  }
+  if (detail.job.status !== "failed" && detail.job.status !== "ready_for_review") {
+    return reply.code(409).send({ message: "Pekerjaan masih diproses." });
+  }
+  if (getQueueStats().totalPending >= config.maxQueuedJobs) {
+    reply.header("Retry-After", "60");
+    return reply.code(429).send({ message: "Antrean pemrosesan sedang penuh. Silakan coba beberapa saat lagi." });
+  }
+  if (!config.adminPassword && await countActiveJobsForOwner(request.ownerId) >= config.maxActiveJobsPerUser) {
+    return reply.code(429).send({
+      message: `Maksimal ${config.maxActiveJobsPerUser} rekaman diproses bersamaan per pengguna. Tunggu proses lain selesai.`,
+    });
   }
   const audioPath = await findAudioPath(detail.job.id);
   if (!audioPath) return reply.code(410).send({ message: "Audio asli sudah tidak tersedia. Silakan unggah ulang." });
@@ -91,41 +235,35 @@ app.post<{ Params: { id: string } }>("/api/jobs/:id/retry", async (request, repl
 });
 
 app.delete<{ Params: { id: string } }>("/api/jobs/:id", async (request, reply) => {
-  const deleted = await deleteJob(request.params.id);
-  if (!deleted) return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
+  const detail = await getJob(request.params.id);
+  if (!detail || (!config.adminPassword && detail.job.ownerId !== request.ownerId)) {
+    return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
+  }
+  await deleteJob(request.params.id);
   return reply.code(204).send();
 });
 
-app.patch<{ Params: { id: string }; Body: unknown }>("/api/jobs/:id/summary", async (request, reply) => {
-  const parsed = sermonSummarySchema.safeParse(request.body);
-  if (!parsed.success) return reply.code(400).send({ message: "Format rangkuman tidak valid.", issues: parsed.error.issues });
-  try {
-    return await updateSummary(request.params.id, parsed.data);
-  } catch (error) {
-    return reply.code(409).send({ message: error instanceof Error ? error.message : "Rangkuman gagal disimpan." });
+app.post("/api/jobs", { config: { rateLimit: { max: 6, timeWindow: "1 minute" } } }, async (request, reply) => {
+  if (getQueueStats().totalPending >= config.maxQueuedJobs) {
+    reply.header("Retry-After", "60");
+    return reply.code(429).send({ message: "Antrean pemrosesan sedang penuh. Silakan coba lagi beberapa menit lagi." });
   }
-});
 
-app.post<{ Params: { id: string } }>("/api/jobs/:id/approve", async (request, reply) => {
-  try {
-    return await approveJob(request.params.id);
-  } catch (error) {
-    return reply.code(409).send({ message: error instanceof Error ? error.message : "Rangkuman gagal disetujui." });
+  const quotaKey = request.ownerId ?? request.ip;
+  if (!config.adminPassword) {
+    if (await countActiveJobsForOwner(request.ownerId) >= config.maxActiveJobsPerUser) {
+      return reply.code(429).send({
+        message: `Maksimal ${config.maxActiveJobsPerUser} rekaman dapat diproses bersamaan. Tunggu proses yang berjalan selesai.`,
+      });
+    }
+    if (getRecentUploadCount(quotaKey) >= config.maxUploadsPerHour) {
+      reply.header("Retry-After", "300");
+      return reply.code(429).send({
+        message: `Batas pemakaian sementara tercapai (maksimal ${config.maxUploadsPerHour} rekaman per jam). Silakan coba lagi nanti.`,
+      });
+    }
   }
-});
 
-app.post<{ Params: { id: string }; Body: { destination?: string } }>("/api/jobs/:id/share/whatsapp", async (request, reply) => {
-  const destination = request.body?.destination?.replace(/[^0-9]/g, "") ?? "";
-  if (!destination) return reply.code(400).send({ message: "Nomor tujuan WhatsApp wajib diisi dengan kode negara." });
-  const detail = await getJob(request.params.id);
-  if (!detail?.result) return reply.code(404).send({ message: "Rangkuman belum tersedia." });
-  if (detail.job.reviewStatus !== "approved") return reply.code(409).send({ message: "Rangkuman harus disetujui sebelum dikirim." });
-  const messageId = await sendWhatsAppText(destination, detail.result.summary.whatsappText);
-  await updateJob(detail.job.id, { sharedAt: new Date().toISOString() });
-  return { messageId };
-});
-
-app.post("/api/jobs", async (request, reply) => {
   const id = randomUUID();
   const fields: Record<string, string> = {};
   let originalFileName = "recording.webm";
@@ -135,16 +273,17 @@ app.post("/api/jobs", async (request, reply) => {
   try {
     for await (const part of request.parts()) {
       if (part.type === "file") {
-        if (!part.mimetype.startsWith("audio/")) {
+        const mime = part.mimetype.toLowerCase();
+        if (!mime.startsWith("audio/") && mime !== "video/webm") {
           part.file.resume();
           return reply.code(415).send({ message: "Format berkas harus berupa audio." });
         }
-        originalFileName = part.filename;
-        const extension = part.mimetype.includes("flac") ? "flac"
-          : part.mimetype.includes("mpeg") || part.mimetype.includes("mp3") ? "mp3"
-          : part.mimetype.includes("ogg") ? "ogg"
-          : part.mimetype.includes("wav") ? "wav"
-          : part.mimetype.includes("mp4") || part.mimetype.includes("aac") ? "m4a"
+        originalFileName = sanitizeFileName(part.filename);
+        const extension = mime.includes("flac") ? "flac"
+          : mime.includes("mpeg") || mime.includes("mp3") ? "mp3"
+          : mime.includes("ogg") ? "ogg"
+          : mime.includes("wav") ? "wav"
+          : mime.includes("mp4") || mime.includes("aac") ? "m4a"
           : "webm";
         audioPath = join(directories.audio, `${id}.${extension}`);
         part.file.on("data", (chunk: Buffer) => { receivedBytes += chunk.length; });
@@ -160,7 +299,14 @@ app.post("/api/jobs", async (request, reply) => {
     }
 
     if (!audioPath || receivedBytes === 0) {
+      if (audioPath) await removeIfPresent(audioPath);
       return reply.code(400).send({ message: "Berkas audio wajib disertakan." });
+    }
+
+    if (!await validateAudioHeader(audioPath)) {
+      await removeIfPresent(audioPath);
+      audioPath = null;
+      return reply.code(415).send({ message: "Berkas tidak dikenali sebagai format audio yang valid." });
     }
 
     const now = new Date().toISOString();
@@ -174,8 +320,10 @@ app.post("/api/jobs", async (request, reply) => {
       audioPath = null;
       return reply.code(400).send({ message: "Metadata ibadah tidak valid.", issues: parsedFields.error.issues });
     }
+
     const job: SermonJob = {
       id,
+      ownerId: config.adminPassword ? null : request.ownerId,
       ...parsedFields.data,
       originalFileName,
       status: "uploaded",
@@ -190,6 +338,7 @@ app.post("/api/jobs", async (request, reply) => {
     };
 
     await createJob(job);
+    if (!config.adminPassword) recordUpload(quotaKey);
     enqueueJob(job.id, audioPath);
     return reply.code(201).send({ job });
   } catch (error) {
@@ -205,6 +354,49 @@ for (const job of await listJobs()) {
     else await updateJob(job.id, { status: "failed", error: "Audio tidak ditemukan setelah server dimulai ulang." });
   }
 }
+
+app.setNotFoundHandler(async (request, reply) => {
+  const pathname = request.url.split("?")[0] ?? "/";
+  if (pathname.startsWith("/api/") || (request.method !== "GET" && request.method !== "HEAD") || !existsSync(webIndexPath)) {
+    return reply.code(404).send({ message: "Rute tidak ditemukan." });
+  }
+
+  let decodedPath: string;
+  try {
+    decodedPath = decodeURIComponent(pathname);
+  } catch {
+    return reply.code(400).send({ message: "URL tidak valid." });
+  }
+  if (decodedPath.includes("\0")) {
+    return reply.code(400).send({ message: "URL tidak valid." });
+  }
+
+  const relativePath = decodedPath.replace(/^\/+/, "");
+  const candidate = relativePath ? resolve(webDistDirectory, relativePath) : webIndexPath;
+  if (candidate !== webDistDirectory && !candidate.startsWith(webDistDirectory + sep)) {
+    return reply.code(403).send({ message: "Akses ditolak." });
+  }
+
+  let targetFile: string | null = null;
+  const candidateStat = await stat(candidate).catch(() => null);
+  if (candidateStat?.isFile()) {
+    targetFile = candidate;
+  } else if (!pathname.startsWith("/assets/") && !extname(relativePath)) {
+    targetFile = webIndexPath;
+  }
+
+  if (!targetFile) {
+    return reply.code(404).send({ message: "Berkas tidak ditemukan." });
+  }
+
+  const extension = extname(targetFile).toLowerCase();
+  reply.type(MIME_TYPES[extension] ?? "application/octet-stream");
+  reply.header(
+    "Cache-Control",
+    targetFile === webIndexPath ? "no-cache" : "public, max-age=31536000, immutable",
+  );
+  return reply.send(createReadStream(targetFile));
+});
 
 app.setErrorHandler((error, _request, reply) => {
   app.log.error(error);

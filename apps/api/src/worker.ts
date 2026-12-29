@@ -69,8 +69,12 @@ export async function processJob(id: string, inputPath: string) {
       await removeIfPresent(inputPath).catch(() => undefined);
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : "Pemrosesan gagal.";
-    await updateJob(id, { status: "failed", error: message }).catch(() => undefined);
+    console.error(`Pemrosesan job ${id} gagal:`, error);
+    const rawMessage = error instanceof Error ? error.message : "";
+    const safeMessage = rawMessage && !rawMessage.includes("/") && !rawMessage.includes("\\") && rawMessage.length <= 200
+      ? rawMessage
+      : "Audio gagal diproses. Pastikan berkas audio valid dan tidak rusak.";
+    await updateJob(id, { status: "failed", error: safeMessage }).catch(() => undefined);
   } finally {
     await removeIfPresent(processedPath).catch(() => undefined);
   }

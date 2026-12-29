@@ -57,8 +57,18 @@ declare module "fastify" {
   }
 }
 
+function pruneUploadHistory(now: number) {
+  const oneHourAgo = now - 3_600_000;
+  for (const [key, timestamps] of uploadHistory) {
+    const recent = timestamps.filter((ts) => ts > oneHourAgo);
+    if (recent.length === 0) uploadHistory.delete(key);
+    else uploadHistory.set(key, recent);
+  }
+}
+
 function getRecentUploadCount(key: string): number {
-  const oneHourAgo = Date.now() - 3_600_000;
+  const now = Date.now();
+  const oneHourAgo = now - 3_600_000;
   const recent = (uploadHistory.get(key) ?? []).filter((ts) => ts > oneHourAgo);
   if (recent.length === 0) uploadHistory.delete(key);
   else uploadHistory.set(key, recent);
@@ -66,9 +76,11 @@ function getRecentUploadCount(key: string): number {
 }
 
 function recordUpload(key: string) {
-  const oneHourAgo = Date.now() - 3_600_000;
+  const now = Date.now();
+  if (uploadHistory.size > 5_000) pruneUploadHistory(now);
+  const oneHourAgo = now - 3_600_000;
   const recent = (uploadHistory.get(key) ?? []).filter((ts) => ts > oneHourAgo);
-  recent.push(Date.now());
+  recent.push(now);
   uploadHistory.set(key, recent);
 }
 
@@ -151,7 +163,7 @@ app.addHook("onRequest", async (request, reply) => {
   reply.setCookie("firman_client", freshOwnerId, {
     path: "/",
     httpOnly: true,
-    sameSite: "lax",
+    sameSite: "strict",
     secure: config.isProduction,
     signed: true,
     maxAge: 60 * 60 * 24 * 30,
@@ -165,10 +177,13 @@ app.addHook("preValidation", async (request, reply) => {
   }
 });
 
-app.post<{ Body: { password?: string } }>("/api/auth/login", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
+app.post<{ Body: { password?: unknown } }>("/api/auth/login", { config: { rateLimit: { max: 5, timeWindow: "1 minute" } } }, async (request, reply) => {
   if (!config.adminPassword) return { authenticated: true };
+  if (typeof request.body?.password !== "string") {
+    return reply.code(400).send({ message: "Format kata sandi tidak valid." });
+  }
   const expected = createHash("sha256").update(config.adminPassword).digest();
-  const received = createHash("sha256").update(request.body?.password ?? "").digest();
+  const received = createHash("sha256").update(request.body.password).digest();
   if (!timingSafeEqual(expected, received)) return reply.code(401).send({ message: "Kata sandi salah." });
   reply.setCookie("firman_session", "authorized", {
     path: "/",
@@ -234,7 +249,7 @@ app.post<{ Params: { id: string } }>("/api/jobs/:id/retry", { config: { rateLimi
   return reply.code(202).send({ job });
 });
 
-app.delete<{ Params: { id: string } }>("/api/jobs/:id", async (request, reply) => {
+app.delete<{ Params: { id: string } }>("/api/jobs/:id", { config: { rateLimit: { max: 20, timeWindow: "1 minute" } } }, async (request, reply) => {
   const detail = await getJob(request.params.id);
   if (!detail || (!config.adminPassword && detail.job.ownerId !== request.ownerId)) {
     return reply.code(404).send({ message: "Rekaman tidak ditemukan." });
@@ -250,13 +265,14 @@ app.post("/api/jobs", { config: { rateLimit: { max: 6, timeWindow: "1 minute" } 
   }
 
   const quotaKey = request.ownerId ?? request.ip;
+  const ipQuotaKey = `ip:${request.ip}`;
   if (!config.adminPassword) {
     if (await countActiveJobsForOwner(request.ownerId) >= config.maxActiveJobsPerUser) {
       return reply.code(429).send({
         message: `Maksimal ${config.maxActiveJobsPerUser} rekaman dapat diproses bersamaan. Tunggu proses yang berjalan selesai.`,
       });
     }
-    if (getRecentUploadCount(quotaKey) >= config.maxUploadsPerHour) {
+    if (getRecentUploadCount(quotaKey) >= config.maxUploadsPerHour || getRecentUploadCount(ipQuotaKey) >= config.maxUploadsPerHour * 3) {
       reply.header("Retry-After", "300");
       return reply.code(429).send({
         message: `Batas pemakaian sementara tercapai (maksimal ${config.maxUploadsPerHour} rekaman per jam). Silakan coba lagi nanti.`,
@@ -338,7 +354,10 @@ app.post("/api/jobs", { config: { rateLimit: { max: 6, timeWindow: "1 minute" } 
     };
 
     await createJob(job);
-    if (!config.adminPassword) recordUpload(quotaKey);
+    if (!config.adminPassword) {
+      recordUpload(quotaKey);
+      recordUpload(ipQuotaKey);
+    }
     enqueueJob(job.id, audioPath);
     return reply.code(201).send({ job });
   } catch (error) {

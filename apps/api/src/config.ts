@@ -45,4 +45,11 @@ export const config = {
   maxUploadsPerHour: parsePositiveInt(process.env.MAX_UPLOADS_PER_HOUR, 6),
   jobTtlHours: parsePositiveInt(process.env.JOB_TTL_HOURS, 24, 0),
   minGeminiIntervalMs: parsePositiveInt(process.env.MIN_GEMINI_INTERVAL_MS, 4000, 0),
+  webstringUrl: process.env.WEBSTRING_URL?.trim() ?? "",
+  webstringAgentKey: process.env.WEBSTRING_AGENT_KEY?.trim() ?? "",
+  webstringNodeId: process.env.WEBSTRING_NODE_ID?.trim() || undefined,
+  webstringNodeName: process.env.WEBSTRING_NODE_NAME?.trim() || undefined,
+  webstringHeartbeatIntervalMs: process.env.WEBSTRING_HEARTBEAT_INTERVAL_MS
+    ? parsePositiveInt(process.env.WEBSTRING_HEARTBEAT_INTERVAL_MS, 20_000, 5_000)
+    : undefined,
 };

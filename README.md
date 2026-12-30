@@ -66,6 +66,20 @@ Aplikasi berjalan di port `3100` (atau nilai `PORT` di `.env`). Untuk deployment
   - Audio asli dihapus otomatis setelah selesai kecuali `RETAIN_ORIGINAL_AUDIO=true`. Job lama dibersihkan otomatis sesuai `JOB_TTL_HOURS` (default 24 jam).
 - Jangan menjalankan `AI_PROVIDER=mock` untuk rekaman nyata.
 
+## Telemetri Webstring (`webstring-agent-sdk`)
+
+Server API terintegrasi dengan `webstring-agent-sdk` (`v1.0.0`) untuk mengirim heartbeat sistem, status antrean pemrosesan, dan laporan insiden (`JOB_PROCESSING_FAILED`, `SERVER_ERROR`, `ORPHANED_JOB_FAILED`, `JOB_CLEANUP_FAILED`) ke server Webstring.
+
+Konfigurasi di `.env` (opsional — jika `WEBSTRING_URL` atau `WEBSTRING_AGENT_KEY` dikosongkan, agen nonaktif otomatis):
+
+```env
+WEBSTRING_URL=https://webstring.domain-anda.com
+WEBSTRING_AGENT_KEY=agent-key-anda
+WEBSTRING_NODE_ID=finsa-prod
+WEBSTRING_NODE_NAME=Finsa API
+WEBSTRING_HEARTBEAT_INTERVAL_MS=20000
+```
+
 ## WhatsApp
 
 Ringkasan diformat agar langsung rapi saat di-paste ke WhatsApp (baris baru, *tebal*, dan bullet `-`). Anda dapat menyalin teks melalui tombol **Salin teks**, atau menggunakan tombol **Bagikan ke WhatsApp** untuk membuka tautan `https://wa.me/?text=...` dengan teks rangkuman terisi otomatis.

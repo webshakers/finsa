@@ -1,4 +1,4 @@
-# Firman Ringkas
+# Finsa
 
 Aplikasi untuk merekam khotbah, memilah bagian ibadah, membuat rangkuman berbasis bukti waktu, dan membagikannya ke WhatsApp.
 

@@ -10,7 +10,7 @@ button, input { font: inherit; }
 .auth-card label { font-size: 11px; text-transform: uppercase; letter-spacing: .1em; }
 .auth-card label input { display: block; width: 100%; margin-top: 8px; padding: 13px; border: 1px solid #10100f; }
 .masthead { height: 82px; padding: 0 5vw; border-bottom: 1px solid #10100f; display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; text-transform: uppercase; font-size: 11px; letter-spacing: .12em; }
-.brand { background: #10100f; color: #fff; width: 46px; height: 46px; display: grid; place-items: center; font: 600 19px "Newsreader", serif; text-decoration: none; }
+.brand { background: #10100f; color: #fff; width: fit-content; min-width: 46px; height: 46px; padding: 0 14px; display: inline-grid; place-items: center; font: 600 18px "Newsreader", serif; letter-spacing: .08em; text-decoration: none; }
 .edition { justify-self: end; }
 .hero { padding: clamp(70px, 10vw, 150px) 5vw 90px; border-bottom: 1px solid #10100f; position: relative; overflow: hidden; }
 .hero::after { content: "✦"; position: absolute; right: 6vw; top: 30%; font-size: clamp(90px, 16vw, 230px); font-weight: 100; line-height: 1; }

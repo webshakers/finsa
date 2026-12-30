@@ -476,10 +476,10 @@ export function App() {
     }
   }
 
-  if (authState === "checking") return <main className="auth-page"><div className="auth-card"><span className="brand">F/R</span><p>Menyiapkan ruang kerja…</p></div></main>;
+  if (authState === "checking") return <main className="auth-page"><div className="auth-card"><span className="brand">FINSA</span><p>Menyiapkan ruang kerja…</p></div></main>;
 
   if (authState === "required") return <main className="auth-page"><form className="auth-card" onSubmit={login}>
-    <span className="brand">F/R</span><p className="eyebrow">Ruang kerja privat</p><h1>Selamat datang kembali.</h1>
+    <span className="brand">FINSA</span><p className="eyebrow">Ruang kerja privat</p><h1>Selamat datang kembali.</h1>
     <label>Kata sandi<input name="password" type="password" autoComplete="current-password" required autoFocus /></label>
     <button className="submit">MASUK →</button>{loginError && <p className="message">{loginError}</p>}
   </form></main>;
@@ -489,13 +489,13 @@ export function App() {
   return (
     <main>
       <header className="masthead">
-        <a className="brand" href="#top" aria-label="Firman Ringkas">F/R</a>
+        <a className="brand" href="#top" aria-label="FINSA">FINSA</a>
         <p>AI sermon intelligence</p>
         <span className="edition">BETA · ID</span>
       </header>
 
       <section className="hero" id="top">
-        <p className="eyebrow">Dari suara menjadi pesan yang dapat dibawa pulang</p>
+        <p className="eyebrow">FINSA · Dari suara menjadi pesan yang dapat dibawa pulang</p>
         <h1>Firman tidak berhenti<br />saat ibadah selesai.</h1>
         <p className="intro">Rekam khotbah, pisahkan suara yang relevan, dan susun ringkasan yang tetap setia pada pesan aslinya.</p>
       </section>
@@ -647,7 +647,7 @@ export function App() {
         <div className="section-heading"><span>03</span><h2>Dukung proyek ini</h2><p>Donasi sukarela</p></div>
         <div className="support-grid">
           <div className="support-copy">
-            <b>Firman Ringkas tersedia gratis tanpa login.</b>
+            <b>FINSA tersedia gratis tanpa login.</b>
             <p>Jika alat ini membantu pelayanan dan jemaat Anda, Anda dapat mengirimkan dukungan sukarela untuk membantu biaya server serta kuota AI.</p>
           </div>
           <DonationCard onCopy={() => void copyToClipboard(DONATION_ACCOUNT_NUMBER, "✓ Nomor rekening BCA sudah disalin.")} />
@@ -660,7 +660,7 @@ export function App() {
           <p className="eyebrow">Terima kasih sudah berbagi</p>
           <h2 id="donation-modal-title">Dukung proyek ini</h2>
           <p className="donation-modal-intro">
-            Firman Ringkas gratis tanpa login. Jika rangkuman ini memberkati dan membantu pelayanan Anda, dukungan sukarela Anda membantu biaya server serta kuota AI.
+            FINSA gratis tanpa login. Jika rangkuman ini memberkati dan membantu pelayanan Anda, dukungan sukarela Anda membantu biaya server serta kuota AI.
           </p>
           <DonationCard onCopy={() => void copyToClipboard(DONATION_ACCOUNT_NUMBER, "✓ Nomor rekening BCA sudah disalin.")} />
           <button className="danger-link donation-later" type="button" onClick={() => setDonationModalOpen(false)}>Tutup</button>
@@ -670,7 +670,7 @@ export function App() {
       {toastMessage && <div className="toast" role="status" aria-live="polite">{toastMessage}</div>}
 
       <footer>
-        <b>FIRMAN RINGKAS</b>
+        <b>FINSA</b>
         <p className="credits">
           Dibuat oleh{" "}
           <a href="https://www.instagram.com/webshake.id" target="_blank" rel="noopener noreferrer">Webshake ID</a>

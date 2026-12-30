@@ -28,6 +28,7 @@ import {
   updateJob,
 } from "./store.js";
 import { enqueueJob, getQueueStats, isJobActiveInWorker } from "./worker.js";
+import { webstringAgent, webstringController } from "./webstring.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const uploadHistory = new Map<string, number[]>();
@@ -91,6 +92,11 @@ function sanitizeFileName(rawName: string | undefined): string {
 
 const app = Fastify({ logger: true, trustProxy: config.trustProxy });
 export { app };
+webstringController.setQueueStatsProvider(getQueueStats);
+webstringController.setLogger({
+  log: (message) => app.log.info(message),
+  warn: (message) => app.log.warn(message),
+});
 await initializeStore();
 await purgeExpiredJobs(config.jobTtlHours, isJobActiveInWorker);
 
@@ -98,12 +104,23 @@ const cleanupTimer = config.jobTtlHours > 0
   ? setInterval(() => {
     void purgeExpiredJobs(config.jobTtlHours, isJobActiveInWorker).catch((error) => {
       app.log.error(error, "Gagal membersihkan job kedaluwarsa");
+      webstringController.reportEvent({
+        type: "JOB_CLEANUP_FAILED",
+        severity: "medium",
+        title: "Pembersihan Job Kedaluwarsa Gagal",
+        description: error instanceof Error ? error.message : String(error),
+      });
     });
   }, 30 * 60_000)
   : null;
 cleanupTimer?.unref();
-app.addHook("onClose", () => {
+app.addHook("onClose", async () => {
   if (cleanupTimer) clearInterval(cleanupTimer);
+  await webstringAgent.stop({
+    flush: true,
+    timeoutMs: 1500,
+    reason: "API server shutting down",
+  });
 });
 
 await app.register(cors, {
@@ -370,7 +387,16 @@ for (const job of await listJobs()) {
   if (["uploaded", "preparing_audio", "transcribing", "classifying", "summarizing"].includes(job.status)) {
     const audioPath = await findAudioPath(job.id);
     if (audioPath) enqueueJob(job.id, audioPath);
-    else await updateJob(job.id, { status: "failed", error: "Audio tidak ditemukan setelah server dimulai ulang." });
+    else {
+      await updateJob(job.id, { status: "failed", error: "Audio tidak ditemukan setelah server dimulai ulang." });
+      webstringController.reportEvent({
+        type: "ORPHANED_JOB_FAILED",
+        severity: "medium",
+        title: "Audio Job Hilang Setelah Restart",
+        description: `Job ${job.id} ditandai gagal karena berkas audio tidak ditemukan setelah server dimulai ulang.`,
+        details: { jobId: job.id, previousStatus: job.status },
+      });
+    }
   }
 }
 
@@ -417,13 +443,25 @@ app.setNotFoundHandler(async (request, reply) => {
   return reply.send(createReadStream(targetFile));
 });
 
-app.setErrorHandler((error, _request, reply) => {
+app.setErrorHandler((error, request, reply) => {
   app.log.error(error);
   const knownError = error instanceof Error ? error : new Error("Unknown server error");
   const statusCode = "statusCode" in knownError && typeof knownError.statusCode === "number"
     ? knownError.statusCode
     : 500;
   const status = statusCode < 500 ? statusCode : 500;
+  if (status === 500) {
+    webstringController.reportEvent({
+      type: "SERVER_ERROR",
+      severity: "high",
+      title: "Unhandled API Server Error",
+      description: knownError.message || "Unexpected internal server error",
+      details: {
+        method: request.method,
+        url: request.url.split("?")[0] ?? "/",
+      },
+    });
+  }
   reply.code(status).send({
     message: status === 500 ? "Terjadi kesalahan pada server." : knownError.message,
   });
@@ -442,4 +480,5 @@ if (process.env.FIRMAN_NO_LISTEN !== "true") {
     process.once("SIGTERM", () => void shutdown("SIGTERM"));
   }
   await app.listen({ port: config.port, host: "0.0.0.0" });
+  webstringAgent.start();
 }

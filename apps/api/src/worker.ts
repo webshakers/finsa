@@ -3,6 +3,7 @@ import { config } from "./config.js";
 import { normalizeAudio, removeIfPresent } from "./audio.js";
 import { analyzeSermon } from "./gemini.js";
 import { directories, getJob, saveResult, updateJob } from "./store.js";
+import { webstringController } from "./webstring.js";
 
 const running = new Set<string>();
 const queued = new Set<string>();
@@ -83,13 +84,16 @@ export async function processJob(id: string, inputPath: string) {
     });
     await updateJob(id, { status: "summarizing", progress: 95 });
     await saveResult(id, result);
+    webstringController.recordJobSucceeded();
     // Hapus audio asli setelah sukses (kecuali retensi diaktifkan) untuk menjaga privasi dan kapasitas disk.
     if (!config.retainOriginalAudio && detail.job.analysisProvider === "gemini") {
       await removeIfPresent(inputPath).catch(() => undefined);
     }
   } catch (error) {
     console.error(`Pemrosesan job ${id} gagal:`, error);
-    await updateJob(id, { status: "failed", error: formatProcessingError(error) }).catch(() => undefined);
+    const userMessage = formatProcessingError(error);
+    webstringController.recordJobFailed(id, userMessage, error);
+    await updateJob(id, { status: "failed", error: userMessage }).catch(() => undefined);
   } finally {
     await removeIfPresent(processedPath).catch(() => undefined);
   }

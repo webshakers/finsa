@@ -54,11 +54,13 @@ export async function normalizeAudio(inputPath: string, outputPath: string) {
   await execa(resolveFfmpegExecutable(), [
     "-hide_banner", "-loglevel", "error", "-y",
     "-i", inputPath,
-    "-vn", "-ac", "1", "-ar", "16000",
-    "-af", "highpass=f=80,afftdn=nf=-25,loudnorm=I=-16:LRA=11:TP=-1.5",
+    "-vn",
+    // Downsample ke mono 16 kHz lebih dulu agar filter suara ringan di VPS dan terhindar dari oversampling 192 kHz loudnorm.
+    "-af", "aresample=16000,aformat=channel_layouts=mono,highpass=f=80,afftdn=nf=-25,dynaudnorm=f=150:g=15",
+    "-ac", "1", "-ar", "16000",
     "-c:a", "flac", outputPath,
   ], {
-    timeout: 180_000,
+    timeout: 600_000,
     maxBuffer: 1024 * 1024,
   });
   await access(outputPath);

@@ -82,6 +82,7 @@ export function App() {
   const previousStatusesRef = useRef<Map<string, SermonJob["status"]>>(new Map());
   const initializedJobsRef = useRef(false);
   const autoOpenedIdsRef = useRef<Set<string>>(new Set());
+  const limitsLoadedRef = useRef(false);
 
   const previewSource = file ?? audioBlob;
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
@@ -199,10 +200,14 @@ export function App() {
 
         setJobs(nextJobs);
         setAuthState("authenticated");
-        if (!limits) {
+        if (!limitsLoadedRef.current) {
+          limitsLoadedRef.current = true;
           void fetch("/api/limits").then((res) => (res.ok ? res.json() : null)).then((info: ServiceLimits | null) => {
             if (!disposed && info) setLimits(info);
-          }).catch(() => undefined);
+            else if (!info) limitsLoadedRef.current = false;
+          }).catch(() => {
+            limitsLoadedRef.current = false;
+          });
         }
         return nextJobs;
       } catch {

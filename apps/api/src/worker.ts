@@ -50,6 +50,25 @@ function pumpQueue() {
   }
 }
 
+function formatProcessingError(error: unknown): string {
+  if (error && typeof error === "object") {
+    if ("timedOut" in error && error.timedOut === true) {
+      return "Pemrosesan audio melewati batas waktu. Coba unggah audio yang lebih singkat atau ukuran lebih kecil.";
+    }
+    if ("code" in error && error.code === "ENOENT") {
+      return "FFmpeg tidak ditemukan di server. Hubungi administrator server.";
+    }
+    if ("code" in error && error.code === "ENOSPC") {
+      return "Penyimpanan server sementara penuh. Silakan coba lagi nanti.";
+    }
+  }
+  const rawMessage = error instanceof Error ? error.message : "";
+  if (rawMessage && !rawMessage.includes("/") && !rawMessage.includes("\\") && rawMessage.length <= 200) {
+    return rawMessage;
+  }
+  return "Audio gagal diproses. Pastikan berkas audio valid dan tidak rusak.";
+}
+
 export async function processJob(id: string, inputPath: string) {
   const processedPath = join(directories.processed, `${id}.flac`);
   try {
@@ -70,11 +89,7 @@ export async function processJob(id: string, inputPath: string) {
     }
   } catch (error) {
     console.error(`Pemrosesan job ${id} gagal:`, error);
-    const rawMessage = error instanceof Error ? error.message : "";
-    const safeMessage = rawMessage && !rawMessage.includes("/") && !rawMessage.includes("\\") && rawMessage.length <= 200
-      ? rawMessage
-      : "Audio gagal diproses. Pastikan berkas audio valid dan tidak rusak.";
-    await updateJob(id, { status: "failed", error: safeMessage }).catch(() => undefined);
+    await updateJob(id, { status: "failed", error: formatProcessingError(error) }).catch(() => undefined);
   } finally {
     await removeIfPresent(processedPath).catch(() => undefined);
   }
